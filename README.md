@@ -7,7 +7,7 @@ Aveiq is a direct-source job discovery app focused on internships, graduate role
 ## Run locally
 
 1. Install Node.js 20+ and PostgreSQL, then create a database named `aveiq`.
-2. Copy `.env.example` to `.env`. Set `DATABASE_URL`, a random `ADMIN_SECRET` (at least 32 characters), `APP_ORIGIN` and `INGEST_SECRET`.
+2. Create a private, untracked `.env` file and set `DATABASE_URL`, a random `ADMIN_SECRET` (at least 32 characters), `APP_ORIGIN` and `INGEST_SECRET`.
 3. Run `npm ci`.
 4. Create the tables with `npm run db:init`.
 5. Start with `npm run dev`, then open `http://localhost:3000`. Admin review is at `/admin`.
@@ -23,7 +23,7 @@ The Blueprint uses Render's free web and PostgreSQL plans to make a no-cost demo
 
 For scheduled ingestion, add the deployed base URL (without a trailing slash) as the GitHub Actions repository variable `AVEIQ_APP_URL`, and copy the generated `INGEST_SECRET` into the repository Actions secret `AVEIQ_INGEST_SECRET`. Run the “Refresh official job sources” workflow manually after setup; later runs trigger ingestion over HTTPS without exposing the database URL to GitHub Actions. The trigger returns before the background import completes; check the site’s last successful source refresh after the first run.
 
-Never publish a real `.env` file. `.env` is ignored by Git; `.env.example` contains placeholders only. Use Render's secret environment variables and GitHub Actions secrets for credentials.
+No environment files are stored in this repository. Git ignores `.env*`; create a local `.env` file only on your machine, and use Render's secret environment variables and GitHub Actions secrets for deployed credentials.
 
 ## Official company sources
 
