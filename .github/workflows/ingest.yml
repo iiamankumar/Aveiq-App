@@ -1,0 +1,29 @@
+name: Refresh official job sources
+
+on:
+  schedule:
+    - cron: "20 2,14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run ingest
+        env:
+          NODE_ENV: production
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GREENHOUSE_BOARDS: ${{ vars.GREENHOUSE_BOARDS }}
+          LEVER_BOARDS: ${{ vars.LEVER_BOARDS }}
+          ASHBY_BOARDS: ${{ vars.ASHBY_BOARDS }}
+          COMPANY_SOURCE_MAP: ${{ vars.COMPANY_SOURCE_MAP }}

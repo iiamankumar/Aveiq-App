@@ -1,0 +1,88 @@
+BEGIN;
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id BIGSERIAL PRIMARY KEY,
+  external_id TEXT NOT NULL,
+  source_key TEXT NOT NULL,
+  source_name TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  title TEXT NOT NULL,
+  company_name TEXT NOT NULL,
+  company_url TEXT,
+  apply_url TEXT NOT NULL,
+  location TEXT NOT NULL DEFAULT 'Location not specified',
+  work_mode TEXT NOT NULL DEFAULT 'Not specified',
+  employment_type TEXT NOT NULL DEFAULT 'Not specified',
+  category TEXT,
+  salary TEXT,
+  description TEXT NOT NULL,
+  published_at TIMESTAMPTZ,
+  first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  career_level TEXT NOT NULL DEFAULT 'unspecified',
+  company_type TEXT NOT NULL DEFAULT 'Employer',
+  is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  status TEXT NOT NULL DEFAULT 'pending',
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT jobs_source_external_unique UNIQUE (source_key, external_id),
+  CONSTRAINT jobs_work_mode_check CHECK (work_mode IN ('Remote', 'Hybrid', 'On-site', 'Not specified')),
+  CONSTRAINT jobs_employment_type_check CHECK (employment_type IN ('Full-time', 'Internship', 'Part-time', 'Contract', 'Freelance', 'Not specified')),
+  CONSTRAINT jobs_career_level_check CHECK (career_level IN ('internship', 'fresher', 'early_career', 'experienced', 'unspecified')),
+  CONSTRAINT jobs_status_check CHECK (status IN ('pending', 'published', 'rejected', 'expired'))
+);
+
+CREATE INDEX IF NOT EXISTS jobs_public_listing_idx
+  ON jobs (published_at DESC NULLS LAST, created_at DESC)
+  WHERE status = 'published';
+CREATE INDEX IF NOT EXISTS jobs_source_status_idx
+  ON jobs (source_key, status);
+CREATE INDEX IF NOT EXISTS jobs_career_mode_type_idx
+  ON jobs (career_level, work_mode, employment_type)
+  WHERE status = 'published';
+
+CREATE TABLE IF NOT EXISTS employer_submissions (
+  id BIGSERIAL PRIMARY KEY,
+  job_id BIGINT NOT NULL UNIQUE REFERENCES jobs(id) ON DELETE CASCADE,
+  contact_email TEXT NOT NULL,
+  review_status TEXT NOT NULL DEFAULT 'pending',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  reviewed_at TIMESTAMPTZ,
+  CONSTRAINT employer_submissions_review_status_check CHECK (review_status IN ('pending', 'approved', 'rejected'))
+);
+CREATE INDEX IF NOT EXISTS employer_submissions_queue_idx
+  ON employer_submissions (created_at)
+  WHERE review_status = 'pending';
+
+CREATE TABLE IF NOT EXISTS listing_reports (
+  id BIGSERIAL PRIMARY KEY,
+  job_id BIGINT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  reason TEXT NOT NULL,
+  details TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  reviewed_at TIMESTAMPTZ,
+  CONSTRAINT listing_reports_reason_check CHECK (reason IN ('expired', 'misleading', 'duplicate', 'suspicious', 'wrong_apply_link', 'other')),
+  CONSTRAINT listing_reports_status_check CHECK (status IN ('open', 'resolved', 'dismissed'))
+);
+CREATE INDEX IF NOT EXISTS listing_reports_queue_idx
+  ON listing_reports (created_at)
+  WHERE status = 'open';
+
+CREATE TABLE IF NOT EXISTS source_syncs (
+  id BIGSERIAL PRIMARY KEY,
+  source_key TEXT NOT NULL,
+  source_name TEXT NOT NULL,
+  status TEXT NOT NULL,
+  fetched_count INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at TIMESTAMPTZ,
+  CONSTRAINT source_syncs_status_check CHECK (status IN ('success', 'failed'))
+);
+CREATE INDEX IF NOT EXISTS source_syncs_success_idx
+  ON source_syncs (completed_at DESC)
+  WHERE status = 'success';
+
+COMMIT;

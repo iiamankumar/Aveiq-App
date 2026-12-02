@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Aveiq Admin</title>
+  <style>
+    :root{font-family:Inter,ui-sans-serif,system-ui,sans-serif;color:#102747;background:#fff;--blue:#2450e8;--line:#e4e9f1;--muted:#66758a}*{box-sizing:border-box}body{margin:0}.wrap{max-width:980px;margin:auto;padding:26px 20px}.head{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);padding-bottom:18px}.head img{width:125px}.muted{color:var(--muted)}.panel,.item{border:1px solid var(--line);border-radius:14px;padding:20px;margin:20px 0;box-shadow:0 6px 24px #10274708}.panel h1,.panel h2{margin:0 0 8px}.item h3{margin:0 0 5px}.item p{line-height:1.55}.meta{font-size:12px;color:var(--muted);margin:7px 0 12px}.description{white-space:pre-wrap;line-height:1.6;color:#41516a;max-height:300px;overflow:auto}.row{display:flex;gap:8px;flex-wrap:wrap}button,.link{border:0;border-radius:9px;padding:10px 14px;background:var(--blue);color:#fff;font-weight:700;cursor:pointer;text-decoration:none}.secondary{background:#f0f3f8;color:#102747}.danger{background:#a52d35}input{width:100%;padding:12px;border:1px solid #d5dce8;border-radius:9px;margin:8px 0 13px}.status{font-size:13px;color:var(--muted)}.hidden{display:none!important}a{color:var(--blue);overflow-wrap:anywhere}@media(max-width:600px){.head{align-items:flex-start;gap:12px;flex-direction:column}.panel,.item{padding:15px}}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="head"><div><a href="/" aria-label="Aveiq home"><img src="/aveiq-logo.svg" alt="AVEIQ"></a><div class="muted">Employer and candidate-report review</div></div><div class="row"><a class="link" href="/">View website</a><button id="logout" class="secondary hidden">Sign out</button></div></header>
+    <section id="login" class="panel"><h1>Admin sign in</h1><p class="muted">Use the admin secret configured by the site operator.</p><form id="login-form"><label for="password">Admin password</label><input id="password" type="password" autocomplete="current-password" required><button>Sign in</button><p id="login-status" class="status" role="status"></p></form></section>
+    <section id="dashboard" class="hidden">
+      <div class="panel"><h1>Pending employer submissions</h1><p class="muted">Review the company, application destination and complete listing before publishing.</p><button id="refresh" class="secondary">Refresh queue</button> <span id="queue-status" class="status"></span></div>
+      <div id="queue"></div>
+      <div class="panel"><h2>Candidate listing reports</h2><p class="muted">Review flags for expired, misleading, duplicate, suspicious or incorrect links.</p><button id="refresh-reports" class="secondary">Refresh reports</button> <span id="report-status" class="status"></span></div>
+      <div id="reports"></div>
+    </section>
+  </main>
+  <script>
+    const $=selector=>document.querySelector(selector);
+    async function api(url,options={}){const response=await fetch(url,{credentials:'same-origin',...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});const data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(data.error||`Request failed (${response.status})`);return data}
+    function node(tag,text,className){const item=document.createElement(tag);if(text!==undefined)item.textContent=String(text??'');if(className)item.className=className;return item}
+    function button(text,className,action){const item=node('button',text,className);item.type='button';item.addEventListener('click',action);return item}
+    function externalLink(label,url){const item=node('a',url||'Not provided');item.textContent=`${label}: ${url||'Not provided'}`;if(url){item.href=url;item.target='_blank';item.rel='noopener noreferrer'}return item}
+    function show(authenticated){$('#login').classList.toggle('hidden',authenticated);$('#dashboard').classList.toggle('hidden',!authenticated);$('#logout').classList.toggle('hidden',!authenticated);if(authenticated){loadQueue();loadReports()}}
+    async function loadQueue(){const status=$('#queue-status'),container=$('#queue');status.textContent='Loading…';try{const data=await api('/api/admin/submissions');status.textContent=`${data.submissions.length} pending`;container.replaceChildren();if(!data.submissions.length){container.append(node('p','No pending employer submissions.','panel'));return}for(const submission of data.submissions){const card=node('article',undefined,'item');card.append(node('h3',`${submission.title} · ${submission.company_name}`),node('p',`${submission.location} · ${submission.work_mode} · ${submission.employment_type} · ${submission.salary||'Compensation not provided'}`,'meta'),node('p',`Contact: ${submission.contact_email}`),externalLink('Company',submission.company_url),document.createElement('br'),externalLink('Apply',submission.apply_url),node('p',submission.description,'description'));const controls=node('div',undefined,'row');controls.append(button('Approve and publish','',async()=>{if(confirm('Publish this employer listing?'))await moderate(`/api/admin/jobs/${submission.id}/approve`,loadQueue)}),button('Reject','danger',async()=>{if(confirm('Reject this employer listing?'))await moderate(`/api/admin/jobs/${submission.id}/reject`,loadQueue)}));card.append(controls);container.append(card)}}catch(error){status.textContent=error.message;if(error.message.includes('401'))show(false)}}
+    async function loadReports(){if($('#dashboard').classList.contains('hidden'))return;const status=$('#report-status'),container=$('#reports');status.textContent='Loading…';try{const data=await api('/api/admin/reports');status.textContent=`${data.reports.length} open`;container.replaceChildren();if(!data.reports.length){container.append(node('p','No open candidate reports.','panel'));return}for(const report of data.reports){const card=node('article',undefined,'item');card.append(node('h3',`${report.title} · ${report.company_name}`),node('p',`Reason: ${report.reason} · Reported ${new Date(report.created_at).toLocaleString()}`,'meta'),node('p',report.details||'No additional details supplied.','description'),externalLink('Apply',report.apply_url));const controls=node('div',undefined,'row');controls.append(button('Mark reviewed','',()=>moderate(`/api/admin/reports/${report.id}/resolve`,loadReports)),button('Dismiss report','secondary',()=>moderate(`/api/admin/reports/${report.id}/dismiss`,loadReports)),button('Remove listing','danger',async()=>{if(confirm('Remove this listing from public results?'))await moderate(`/api/admin/jobs/${report.job_id}/expire`,loadReports)}));card.append(controls);container.append(card)}}catch(error){status.textContent=error.message;if(error.message.includes('401'))show(false)}}
+    async function moderate(url,refresh){try{await api(url,{method:'POST',body:'{}'});await refresh()}catch(error){alert(error.message)}}
+    $('#login-form').addEventListener('submit',async event=>{event.preventDefault();$('#login-status').textContent='Signing in…';try{await api('/api/admin/session',{method:'POST',body:JSON.stringify({password:$('#password').value})});$('#password').value='';show(true)}catch(error){$('#login-status').textContent=error.message}});
+    $('#refresh').addEventListener('click',loadQueue);$('#refresh-reports').addEventListener('click',loadReports);
+    $('#logout').addEventListener('click',async()=>{try{await api('/api/admin/session',{method:'DELETE'})}finally{show(false)}});
+    show(false);
+  </script>
+</body>
+</html>

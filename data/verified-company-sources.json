@@ -1,0 +1,65 @@
+[
+  {
+    "company": "Meesho",
+    "ats": "Lever",
+    "board": "meesho",
+    "careersUrl": "https://jobs.lever.co/meesho",
+    "market": "India",
+    "companyType": "Startup",
+    "focus": "India-first"
+  },
+  {
+    "company": "Drivetrain",
+    "ats": "Lever",
+    "board": "drivetrain",
+    "careersUrl": "https://jobs.lever.co/drivetrain",
+    "market": "India hiring",
+    "companyType": "Startup",
+    "focus": "India-first"
+  },
+  {
+    "company": "Dozee",
+    "ats": "Lever",
+    "board": "dozee",
+    "careersUrl": "https://jobs.lever.co/dozee",
+    "market": "India",
+    "companyType": "Startup",
+    "focus": "India-first"
+  },
+  {
+    "company": "Merkle Science",
+    "ats": "Lever",
+    "board": "merklescience",
+    "careersUrl": "https://jobs.lever.co/merklescience",
+    "market": "India hiring",
+    "companyType": "Startup",
+    "focus": "India-first"
+  },
+  {
+    "company": "Hevo Data",
+    "ats": "Lever",
+    "board": "hevodata",
+    "careersUrl": "https://jobs.lever.co/hevodata",
+    "market": "India",
+    "companyType": "Startup",
+    "focus": "India-first"
+  },
+  {
+    "company": "Fam",
+    "ats": "Lever",
+    "board": "fampay",
+    "careersUrl": "https://jobs.lever.co/fampay",
+    "market": "India",
+    "companyType": "Startup",
+    "focus": "India-first"
+  },
+  {
+    "company": "Wayground",
+    "ats": "Lever",
+    "board": "Wayground",
+    "careersUrl": "https://jobs.lever.co/Wayground",
+    "market": "India",
+    "companyType": "Product company",
+    "focus": "India hiring"
+  }
+]
