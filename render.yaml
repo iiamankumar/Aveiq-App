@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: aveiq
+    runtime: node
+    plan: free
+    region: singapore
+    autoDeployTrigger: off
+    buildCommand: npm ci
+    startCommand: npm run db:init:node && npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: aveiq-db
+          property: connectionString
+      - key: ADMIN_SECRET
+        generateValue: true
+      - key: INGEST_SECRET
+        generateValue: true
+      - key: GREENHOUSE_BOARDS
+        value: ""
+      - key: LEVER_BOARDS
+        value: ""
+      - key: ASHBY_BOARDS
+        value: ""
+      - key: COMPANY_SOURCE_MAP
+        value: "{}"
+
+databases:
+  - name: aveiq-db
+    databaseName: aveiq
+    user: aveiq
+    plan: free
+    region: singapore

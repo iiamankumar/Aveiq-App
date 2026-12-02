@@ -118,7 +118,7 @@ export function createApp({ pool, env = process.env } = {}) {
     ssl: env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
   });
   const app = express();
-  const appOrigin = env.APP_ORIGIN || 'http://localhost:3000';
+  const appOrigin = env.APP_ORIGIN || env.RENDER_EXTERNAL_URL || 'http://localhost:3000';
   app.locals.env = env;
   app.locals.pool = database;
 

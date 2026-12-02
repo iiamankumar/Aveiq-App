@@ -11,6 +11,7 @@
     "dev": "node --watch src/server.js",
     "ingest": "node src/ingest.js",
     "db:init": "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f db/schema.sql",
+    "db:init:node": "node src/init-db.js",
     "test": "node --test"
   },
   "dependencies": {

@@ -15,6 +15,16 @@ Aveiq is a direct-source job discovery app focused on internships, graduate role
 
 `npm run db:init` applies the idempotent starter schema. Back up the database before applying schema changes to a populated production database.
 
+## Deploy a live demo
+
+The repository includes a Render Blueprint. [Deploy Aveiq to Render](https://render.com/deploy?repo=https://github.com/iiamankumar/Aveiq-App) and review the resources before creating them. The Blueprint generates the admin and ingestion secrets, initializes the schema at startup, and uses Render's service URL for same-origin admin security. After the first deployment, open the service URL and sign in at `/admin` using the generated `ADMIN_SECRET` from the Render dashboard.
+
+The Blueprint uses Render's free web and PostgreSQL plans to make a no-cost demo possible. Free web services can sleep when idle, and free PostgreSQL databases expire after 30 days and have no backups. Do not put real candidate or employer data there; upgrade to a durable database plan and configure backups before production.
+
+For scheduled ingestion, add the deployed base URL (without a trailing slash) as the GitHub Actions repository variable `AVEIQ_APP_URL`, and copy the generated `INGEST_SECRET` into the repository Actions secret `AVEIQ_INGEST_SECRET`. Run the “Refresh official job sources” workflow manually after setup; later runs trigger ingestion over HTTPS without exposing the database URL to GitHub Actions. The trigger returns before the background import completes; check the site’s last successful source refresh after the first run.
+
+Never publish a real `.env` file. `.env` is ignored by Git; `.env.example` contains placeholders only. Use Render's secret environment variables and GitHub Actions secrets for credentials.
+
 ## Official company sources
 
 The starter source registry is `data/verified-company-sources.json`; it configures Lever boards for Meesho, Drivetrain, Dozee, Merkle Science, Hevo Data, Fam and Wayground. Source categories describe the curated companies and do not claim that every job is entry-level or India-located. The importer fetches public ATS feeds; it does not scrape LinkedIn, Internshala, YC Work at a Startup or Wellfound.
@@ -30,7 +40,7 @@ The direct-application validator accepts company-hosted URLs and links on suppor
 
 ## Daily refresh
 
-`.github/workflows/ingest.yml` runs at 02:20 and 14:20 UTC (07:50 and 19:50 India Standard Time), and can be run manually. Add `DATABASE_URL` as a GitHub Actions secret. Optional Actions variables are `GREENHOUSE_BOARDS`, `LEVER_BOARDS`, `ASHBY_BOARDS` and `COMPANY_SOURCE_MAP`. The API also exposes `POST /api/admin/ingest`, protected by `x-ingest-secret`; never put that secret in browser code.
+`.github/workflows/ingest.yml` runs at 02:20 and 14:20 UTC (07:50 and 19:50 India Standard Time), and can be run manually. Configure `AVEIQ_APP_URL` as a GitHub Actions repository variable and `AVEIQ_INGEST_SECRET` as a repository secret. The API also exposes `POST /api/admin/ingest`, protected by `x-ingest-secret`; never put that secret in browser code.
 
 A successful complete board fetch is authoritative: postings no longer present are marked expired. A failed board fetch never expires its existing listings. Source dates, salaries, work modes and employment types are not guessed when omitted. Career stage is conservatively inferred from explicit source wording; ambiguous roles stay unspecified.
 

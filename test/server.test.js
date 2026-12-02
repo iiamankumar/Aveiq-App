@@ -56,7 +56,10 @@ test('candidate and admin pages are served by the app', async () => {
 
 test('admin login issues a session cookie and protects review endpoints', async () => {
   const pool = fakePool();
-  const app = createApp({ pool, env: { ADMIN_SECRET: 'test-secret-with-more-than-32-characters', APP_ORIGIN: 'http://localhost:3000' } });
+  const app = createApp({
+    pool,
+    env: { ADMIN_SECRET: 'test-secret-with-more-than-32-characters', RENDER_EXTERNAL_URL: 'https://aveiq.onrender.com' },
+  });
   await withServer(app, async baseUrl => {
     const denied = await fetch(`${baseUrl}/api/admin/submissions`);
     assert.equal(denied.status, 401);
@@ -70,7 +73,7 @@ test('admin login issues a session cookie and protects review endpoints', async 
 
     const login = await fetch(`${baseUrl}/api/admin/session`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', origin: 'https://aveiq.onrender.com' },
       body: JSON.stringify({ password: 'test-secret-with-more-than-32-characters' }),
     });
     assert.equal(login.status, 200);
