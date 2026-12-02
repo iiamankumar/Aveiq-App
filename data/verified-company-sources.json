@@ -61,5 +61,41 @@
     "market": "India",
     "companyType": "Product company",
     "focus": "India hiring"
+  },
+  {
+    "company": "Atlys",
+    "ats": "Ashby",
+    "board": "atlys",
+    "careersUrl": "https://careers.atlys.com/",
+    "market": "India",
+    "companyType": "Startup",
+    "focus": "India-first"
+  },
+  {
+    "company": "Airbound",
+    "ats": "Ashby",
+    "board": "airbound",
+    "careersUrl": "https://www.airbound.com/careers",
+    "market": "Bengaluru, India",
+    "companyType": "Startup",
+    "focus": "India-first"
+  },
+  {
+    "company": "CynLr",
+    "ats": "Ashby",
+    "board": "cynlr",
+    "careersUrl": "https://www.cynlr.com/careers",
+    "market": "Bengaluru, India",
+    "companyType": "Startup",
+    "focus": "India-first"
+  },
+  {
+    "company": "Sarvam AI",
+    "ats": "Ashby",
+    "board": "sarvam",
+    "careersUrl": "https://www.sarvam.ai/careers",
+    "market": "Bengaluru, India",
+    "companyType": "Startup",
+    "focus": "India-first"
   }
 ]

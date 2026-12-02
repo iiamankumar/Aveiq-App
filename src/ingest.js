@@ -12,6 +12,7 @@ const pool = new Pool({
 });
 const root = path.dirname(fileURLToPath(import.meta.url));
 const registry = JSON.parse(await readFile(path.join(root, '../data/verified-company-sources.json'), 'utf8'));
+const supportedAts = new Set(['greenhouse', 'lever', 'ashby']);
 
 function parseCompanyMap() {
   let custom;
@@ -33,11 +34,13 @@ function parseCompanyMap() {
 }
 
 const companyMap = parseCompanyMap();
-const boards = [
-  ...String(process.env.GREENHOUSE_BOARDS || '').split(',').map(value => value.trim()).filter(Boolean).map(slug => ({ type: 'greenhouse', slug })),
-  ...String(process.env.LEVER_BOARDS || registry.map(source => source.board).join(',')).split(',').map(value => value.trim()).filter(Boolean).map(slug => ({ type: 'lever', slug })),
-  ...String(process.env.ASHBY_BOARDS || '').split(',').map(value => value.trim()).filter(Boolean).map(slug => ({ type: 'ashby', slug })),
-];
+const boards = [...supportedAts].flatMap(type => {
+  const configured = process.env[`${type.toUpperCase()}_BOARDS`]?.trim();
+  const slugs = !configured
+    ? registry.filter(source => source.ats?.toLowerCase() === type).map(source => source.board)
+    : configured.split(',').map(value => value.trim()).filter(Boolean);
+  return slugs.map(slug => ({ type, slug }));
+});
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
 async function fetchJson(url, attempts = 3) {
@@ -132,7 +135,7 @@ async function saveBoard(board) {
 async function main() {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
   if (!boards.length) {
-    console.log('No company boards configured. Add only verified employer ATS slugs to the environment.');
+    console.log('No verified company boards configured. Add only verified employer ATS slugs to the environment.');
     return;
   }
 

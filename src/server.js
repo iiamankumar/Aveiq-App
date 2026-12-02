@@ -6,13 +6,20 @@ import rateLimit from 'express-rate-limit';
 import pg from 'pg';
 import { z } from 'zod';
 import path from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
+import { scoreResume } from './ats.js';
 import { classifyCareerLevel, isDirectEmployerApplyUrl, isValidHttpsUrl } from './normalize.js';
 
 const { Pool } = pg;
 const root = path.dirname(fileURLToPath(import.meta.url));
 const adminCookie = 'aveiq_admin';
+const candidateCookie = 'aveiq_candidate';
+const scrypt = promisify(scryptCallback);
+const sourceRegistry = JSON.parse(await readFile(path.join(root, '../data/verified-company-sources.json'), 'utf8'));
+const sessionLifetimeMs = 30 * 24 * 60 * 60 * 1000;
 
 const postSchema = z.object({
   title: z.string().trim().min(3).max(140),
@@ -31,6 +38,30 @@ const postSchema = z.object({
 const reportSchema = z.object({
   reason: z.enum(['expired', 'misleading', 'duplicate', 'suspicious', 'wrong_apply_link', 'other']),
   details: z.string().trim().max(1000).optional().or(z.literal('')),
+}).strict();
+const credentialsSchema = z.object({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(12).max(128),
+}).strict();
+const profileSchema = z.object({
+  fullName: z.string().trim().max(120),
+  location: z.string().trim().max(120),
+  desiredRole: z.string().trim().max(140),
+  skills: z.array(z.string().trim().min(1).max(40)).max(30),
+  resumeText: z.string().max(30000),
+}).strict();
+const atsScoreSchema = z.object({
+  jobId: z.number().int().positive(),
+  resumeText: z.string().max(30000).optional(),
+}).strict();
+const contactSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().max(254),
+  category: z.enum(['support', 'press', 'sales', 'partnership', 'enterprise', 'other']),
+  message: z.string().trim().min(10).max(3000),
+}).strict();
+const accountDeleteSchema = z.object({
+  password: z.string().min(12).max(128),
 }).strict();
 
 const careerLevels = new Set(['early-career', 'internship', 'fresher', 'early_career', 'experienced', 'unspecified']);
@@ -53,14 +84,72 @@ function adminToken(expires, secret) {
   return `${expires}.${signature}`;
 }
 
-function setSessionCookie(res, token, env, maxAge) {
+function setSessionCookie(res, token, env, maxAge, cookieName = adminCookie, cookiePath = '/api/admin') {
   const secure = env.NODE_ENV === 'production' ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `${adminCookie}=${token}; HttpOnly; SameSite=Strict; Path=/api/admin; Max-Age=${maxAge}${secure}`);
+  res.setHeader('Set-Cookie', `${cookieName}=${token}; HttpOnly; SameSite=Strict; Path=${cookiePath}; Max-Age=${maxAge}${secure}`);
+}
+
+function cookieValue(req, name) {
+  return String(req.headers.cookie || '')
+    .split(';')
+    .map(part => part.trim())
+    .find(part => part.startsWith(`${name}=`))
+    ?.slice(name.length + 1);
+}
+
+function hashToken(token) {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+async function passwordHash(password) {
+  const salt = randomBytes(16).toString('hex');
+  const derived = await scrypt(password, salt, 64);
+  return `scrypt$${salt}$${derived.toString('hex')}`;
+}
+
+async function passwordMatches(password, storedHash) {
+  const [algorithm, salt, expectedHex] = String(storedHash || '').split('$');
+  if (algorithm !== 'scrypt' || !/^[a-f\d]{32}$/i.test(salt || '') || !/^[a-f\d]{128}$/i.test(expectedHex || '')) return false;
+  const actual = await scrypt(password, salt, 64);
+  return timingSafeEqual(actual, Buffer.from(expectedHex, 'hex'));
+}
+
+async function createCandidateSession(database, accountId, res, env) {
+  const token = randomBytes(32).toString('base64url');
+  const expiresAt = new Date(Date.now() + sessionLifetimeMs);
+  await database.query('DELETE FROM candidate_sessions WHERE account_id=$1 AND expires_at<=NOW()', [accountId]);
+  await database.query(
+    'INSERT INTO candidate_sessions(token_hash,account_id,expires_at) VALUES($1,$2,$3)',
+    [hashToken(token), accountId, expiresAt],
+  );
+  setSessionCookie(res, token, env, sessionLifetimeMs / 1000, candidateCookie, '/api');
+  return expiresAt;
 }
 
 function originAllowed(req, appOrigin) {
   const origin = req.get('origin');
   return !origin || origin === appOrigin;
+}
+
+async function requireCandidate(req, res, next) {
+  if (!originAllowed(req, req.app.locals.appOrigin)) return res.sendStatus(403);
+  const token = cookieValue(req, candidateCookie);
+  if (!token) return res.status(401).json({ error: 'Sign in to continue' });
+  try {
+    const { rows } = await req.app.locals.pool.query(`
+      SELECT a.id,a.email,p.full_name,p.location,p.desired_role,p.skills,p.resume_text
+      FROM candidate_sessions s
+      JOIN candidate_accounts a ON a.id=s.account_id
+      LEFT JOIN candidate_profiles p ON p.account_id=a.id
+      WHERE s.token_hash=$1 AND s.expires_at>NOW()
+    `, [hashToken(token)]);
+    if (!rows[0]) return res.status(401).json({ error: 'Session expired. Please sign in again.' });
+    req.candidate = rows[0];
+    return next();
+  } catch (error) {
+    console.error('Candidate session lookup failed:', error.message);
+    return res.status(500).json({ error: 'Could not verify session' });
+  }
 }
 
 function requireAdmin(req, res, next) {
@@ -121,12 +210,153 @@ export function createApp({ pool, env = process.env } = {}) {
   const appOrigin = env.APP_ORIGIN || env.RENDER_EXTERNAL_URL || 'http://localhost:3000';
   app.locals.env = env;
   app.locals.pool = database;
+  app.locals.appOrigin = appOrigin;
 
   app.use(helmet({ contentSecurityPolicy: false }));
   app.use(cors({ origin: appOrigin, credentials: true }));
   app.use(express.json({ limit: '300kb' }));
   app.use('/api', rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false }));
   app.use(express.static(path.join(root, '../public')));
+
+  app.post('/api/auth/signup',
+    rateLimit({ windowMs: 15 * 60_000, limit: 8, standardHeaders: true, legacyHeaders: false }),
+    async (req, res) => {
+      if (!originAllowed(req, appOrigin)) return res.sendStatus(403);
+      const parsed = credentialsSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: 'Use a valid email and a password of at least 12 characters' });
+      const email = parsed.data.email.toLowerCase();
+      try {
+        const digest = await passwordHash(parsed.data.password);
+        const client = await database.connect();
+        let account;
+        try {
+          await client.query('BEGIN');
+          const result = await client.query(
+            'INSERT INTO candidate_accounts(email,password_hash) VALUES($1,$2) RETURNING id,email',
+            [email, digest],
+          );
+          account = result.rows[0];
+          await client.query('INSERT INTO candidate_profiles(account_id) VALUES($1)', [account.id]);
+          await client.query('COMMIT');
+        } catch (error) {
+          try {
+            await client.query('ROLLBACK');
+          } catch (rollbackError) {
+            console.error('Could not roll back account creation:', rollbackError.message);
+          }
+          if (error.code === '23505') return res.status(409).json({ error: 'An account with this email already exists' });
+          throw error;
+        } finally {
+          client.release();
+        }
+        const expiresAt = await createCandidateSession(database, account.id, res, env);
+        return res.status(201).json({ user: { id: account.id, email: account.email, fullName: '' }, expiresAt });
+      } catch (error) {
+        console.error('Could not create candidate account:', error.message);
+        return res.status(500).json({ error: 'Could not create account' });
+      }
+    });
+
+  app.post('/api/auth/login',
+    rateLimit({ windowMs: 15 * 60_000, limit: 10, standardHeaders: true, legacyHeaders: false }),
+    async (req, res) => {
+      if (!originAllowed(req, appOrigin)) return res.sendStatus(403);
+      const parsed = credentialsSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email and password' });
+      try {
+        const { rows } = await database.query(`
+          SELECT a.id,a.email,a.password_hash,p.full_name
+          FROM candidate_accounts a
+          LEFT JOIN candidate_profiles p ON p.account_id=a.id
+          WHERE a.email=$1
+        `, [parsed.data.email.toLowerCase()]);
+        const account = rows[0];
+        if (!account || !await passwordMatches(parsed.data.password, account.password_hash)) {
+          return res.status(401).json({ error: 'Email or password is incorrect' });
+        }
+        const expiresAt = await createCandidateSession(database, account.id, res, env);
+        return res.json({ user: { id: account.id, email: account.email, fullName: account.full_name || '' }, expiresAt });
+      } catch (error) {
+        console.error('Candidate sign-in failed:', error.message);
+        return res.status(500).json({ error: 'Could not sign in' });
+      }
+    });
+
+  app.get('/api/auth/me', async (req, res) => {
+    const token = cookieValue(req, candidateCookie);
+    if (!token) return res.json({ user: null });
+    try {
+      const { rows } = await database.query(`
+        SELECT a.id,a.email,p.full_name,p.location,p.desired_role,p.skills
+        FROM candidate_sessions s
+        JOIN candidate_accounts a ON a.id=s.account_id
+        LEFT JOIN candidate_profiles p ON p.account_id=a.id
+        WHERE s.token_hash=$1 AND s.expires_at>NOW()
+      `, [hashToken(token)]);
+      return res.json({ user: rows[0] || null });
+    } catch (error) {
+      console.error('Could not load candidate session:', error.message);
+      return res.status(500).json({ error: 'Could not load account' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    if (!originAllowed(req, appOrigin)) return res.sendStatus(403);
+    const token = cookieValue(req, candidateCookie);
+    try {
+      if (token) await database.query('DELETE FROM candidate_sessions WHERE token_hash=$1', [hashToken(token)]);
+      setSessionCookie(res, '', env, 0, candidateCookie, '/api');
+      return res.json({ ok: true });
+    } catch (error) {
+      console.error('Could not end candidate session:', error.message);
+      return res.status(500).json({ error: 'Could not sign out' });
+    }
+  });
+
+  app.delete('/api/auth/account', requireCandidate, async (req, res) => {
+    const parsed = accountDeleteSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Enter your password to delete your account' });
+    try {
+      const { rows } = await database.query(
+        'SELECT password_hash FROM candidate_accounts WHERE id=$1',
+        [req.candidate.id],
+      );
+      if (!rows[0] || !await passwordMatches(parsed.data.password, rows[0].password_hash)) {
+        return res.status(401).json({ error: 'Password is incorrect' });
+      }
+      await database.query('DELETE FROM candidate_accounts WHERE id=$1', [req.candidate.id]);
+      setSessionCookie(res, '', env, 0, candidateCookie, '/api');
+      return res.json({ ok: true, message: 'Account and saved profile data deleted' });
+    } catch (error) {
+      console.error('Could not delete candidate account:', error.message);
+      return res.status(500).json({ error: 'Could not delete account' });
+    }
+  });
+
+  app.get('/api/companies', async (_req, res) => {
+    try {
+      const { rows } = await database.query(`
+        SELECT company_name,COUNT(*)::int AS active_jobs
+        FROM jobs
+        WHERE status='published' AND (expires_at IS NULL OR expires_at>NOW())
+        GROUP BY company_name
+      `);
+      const counts = new Map(rows.map(row => [row.company_name.toLowerCase(), row.active_jobs]));
+      return res.json({
+        companies: sourceRegistry.map(source => ({
+          name: source.company,
+          companyType: source.companyType,
+          market: source.market || source.focus,
+          careersUrl: source.careersUrl,
+          sourceType: source.ats,
+          activeJobs: counts.get(source.company.toLowerCase()) || 0,
+        })),
+      });
+    } catch (error) {
+      console.error('Could not load verified company directory:', error.message);
+      return res.status(500).json({ error: 'Could not load companies' });
+    }
+  });
 
   app.post('/api/admin/session',
     rateLimit({ windowMs: 15 * 60_000, limit: 5, standardHeaders: true, legacyHeaders: false }),
@@ -159,6 +389,127 @@ export function createApp({ pool, env = process.env } = {}) {
     } catch (error) {
       console.error('Health check failed:', error.message);
       return res.status(503).json({ ok: false, error: 'Database unavailable' });
+    }
+  });
+
+  app.post('/api/contact',
+    rateLimit({ windowMs: 60 * 60_000, limit: 5, standardHeaders: true, legacyHeaders: false }),
+    async (req, res) => {
+      if (!originAllowed(req, appOrigin)) return res.sendStatus(403);
+      const parsed = contactSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: 'Enter your name, a valid email and a message of at least 10 characters' });
+      try {
+        await database.query(
+          'INSERT INTO contact_messages(name,email,category,message) VALUES($1,$2,$3,$4)',
+          [parsed.data.name, parsed.data.email.toLowerCase(), parsed.data.category, parsed.data.message],
+        );
+        return res.status(202).json({ ok: true, message: 'Your message has been received' });
+      } catch (error) {
+        console.error('Could not save contact message:', error.message);
+        return res.status(500).json({ error: 'Could not send your message' });
+      }
+    });
+
+  app.get('/api/profile', requireCandidate, (req, res) => {
+    const { id, email, full_name, location, desired_role, skills, resume_text } = req.candidate;
+    return res.json({
+      profile: {
+        id, email, fullName: full_name || '', location: location || '',
+        desiredRole: desired_role || '', skills: skills || [], resumeText: resume_text || '',
+      },
+    });
+  });
+
+  app.put('/api/profile', requireCandidate, async (req, res) => {
+    const parsed = profileSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Profile fields are invalid' });
+    const profile = parsed.data;
+    const skills = [...new Set(profile.skills.map(skill => skill.trim()).filter(Boolean))].slice(0, 30);
+    try {
+      const { rows } = await database.query(`
+        INSERT INTO candidate_profiles(account_id,full_name,location,desired_role,skills,resume_text,updated_at)
+        VALUES($1,$2,$3,$4,$5,$6,NOW())
+        ON CONFLICT(account_id) DO UPDATE SET
+          full_name=EXCLUDED.full_name,location=EXCLUDED.location,desired_role=EXCLUDED.desired_role,
+          skills=EXCLUDED.skills,resume_text=EXCLUDED.resume_text,updated_at=NOW()
+        RETURNING full_name,location,desired_role,skills,resume_text
+      `, [req.candidate.id, profile.fullName, profile.location, profile.desiredRole, skills, profile.resumeText]);
+      return res.json({ profile: { id: req.candidate.id, email: req.candidate.email, fullName: rows[0].full_name, location: rows[0].location, desiredRole: rows[0].desired_role, skills: rows[0].skills, resumeText: rows[0].resume_text } });
+    } catch (error) {
+      console.error('Could not save candidate profile:', error.message);
+      return res.status(500).json({ error: 'Could not save profile' });
+    }
+  });
+
+  app.get('/api/saved-jobs', requireCandidate, async (req, res) => {
+    try {
+      const { rows } = await database.query(`
+        SELECT j.id,j.title,j.company_name,j.company_url,j.apply_url,j.source_url,j.location,
+          j.work_mode,j.employment_type,j.category,j.salary,j.description,j.published_at,
+          j.first_seen_at,j.last_seen_at,j.career_level,j.company_type,j.source_name,j.is_verified,
+          s.created_at AS saved_at
+        FROM candidate_saved_jobs s JOIN jobs j ON j.id=s.job_id
+        WHERE s.account_id=$1 AND j.status='published' AND (j.expires_at IS NULL OR j.expires_at>NOW())
+        ORDER BY s.created_at DESC
+      `, [req.candidate.id]);
+      return res.json({ jobs: rows });
+    } catch (error) {
+      console.error('Could not load saved jobs:', error.message);
+      return res.status(500).json({ error: 'Could not load saved jobs' });
+    }
+  });
+
+  app.post('/api/jobs/:id/save', requireCandidate, async (req, res) => {
+    const id = validId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid listing ID' });
+    try {
+      const { rows } = await database.query(`
+        INSERT INTO candidate_saved_jobs(account_id,job_id)
+        SELECT $1,id FROM jobs WHERE id=$2 AND status='published' AND (expires_at IS NULL OR expires_at>NOW())
+        ON CONFLICT(account_id,job_id) DO NOTHING
+        RETURNING job_id
+      `, [req.candidate.id, id]);
+      if (!rows[0]) {
+        const exists = await database.query(
+          'SELECT 1 FROM candidate_saved_jobs WHERE account_id=$1 AND job_id=$2',
+          [req.candidate.id, id],
+        );
+        if (!exists.rows[0]) return res.status(404).json({ error: 'Listing is no longer available' });
+      }
+      return res.status(201).json({ ok: true, saved: true, jobId: id });
+    } catch (error) {
+      console.error('Could not save listing:', error.message);
+      return res.status(500).json({ error: 'Could not save listing' });
+    }
+  });
+
+  app.delete('/api/jobs/:id/save', requireCandidate, async (req, res) => {
+    const id = validId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid listing ID' });
+    try {
+      await database.query('DELETE FROM candidate_saved_jobs WHERE account_id=$1 AND job_id=$2', [req.candidate.id, id]);
+      return res.json({ ok: true, saved: false, jobId: id });
+    } catch (error) {
+      console.error('Could not remove saved listing:', error.message);
+      return res.status(500).json({ error: 'Could not remove saved listing' });
+    }
+  });
+
+  app.post('/api/profile/ats-score', requireCandidate, async (req, res) => {
+    const parsed = atsScoreSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Choose a valid job and provide resume text' });
+    try {
+      const { rows } = await database.query(`
+        SELECT title,category,description FROM jobs
+        WHERE id=$1 AND status='published' AND (expires_at IS NULL OR expires_at>NOW())
+      `, [parsed.data.jobId]);
+      if (!rows[0]) return res.status(404).json({ error: 'Listing is no longer available' });
+      const resumeText = parsed.data.resumeText ?? req.candidate.resume_text ?? '';
+      if (resumeText.trim().length < 60) return res.status(400).json({ error: 'Add at least 60 characters of resume text to your profile or this form' });
+      return res.json({ result: scoreResume(resumeText, rows[0]) });
+    } catch (error) {
+      console.error('Could not score resume:', error.message);
+      return res.status(500).json({ error: 'Could not score resume' });
     }
   });
 
@@ -209,7 +560,7 @@ export function createApp({ pool, env = process.env } = {}) {
       values.push(companyType);
       sql += ` AND company_type=$${values.length}`;
     }
-    sql += ' ORDER BY published_at DESC NULLS LAST, created_at DESC LIMIT 300';
+    sql += " ORDER BY CASE WHEN company_type='Startup' THEN 0 ELSE 1 END, published_at DESC NULLS LAST, created_at DESC LIMIT 300";
     try {
       const [{ rows }, sync] = await Promise.all([
         database.query(sql, values),
@@ -386,6 +737,36 @@ export function createApp({ pool, env = process.env } = {}) {
     } catch (error) {
       console.error('Could not load listing reports:', error.message);
       return res.status(500).json({ error: 'Could not load reports' });
+    }
+  });
+
+  app.get('/api/admin/contact-messages', async (_req, res) => {
+    try {
+      const { rows } = await database.query(`
+        SELECT id,name,email,category,message,status,created_at
+        FROM contact_messages WHERE status='open'
+        ORDER BY created_at ASC LIMIT 200
+      `);
+      return res.json({ messages: rows });
+    } catch (error) {
+      console.error('Could not load contact messages:', error.message);
+      return res.status(500).json({ error: 'Could not load messages' });
+    }
+  });
+
+  app.post('/api/admin/contact-messages/:id/resolve', async (req, res) => {
+    const id = validId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid message ID' });
+    try {
+      const { rows } = await database.query(
+        "UPDATE contact_messages SET status='resolved' WHERE id=$1 AND status='open' RETURNING id",
+        [id],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Open message not found' });
+      return res.json({ ok: true, id: rows[0].id });
+    } catch (error) {
+      console.error('Could not resolve contact message:', error.message);
+      return res.status(500).json({ error: 'Could not resolve message' });
     }
   });
 

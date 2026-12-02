@@ -85,4 +85,55 @@ CREATE INDEX IF NOT EXISTS source_syncs_success_idx
   ON source_syncs (completed_at DESC)
   WHERE status = 'success';
 
+CREATE TABLE IF NOT EXISTS candidate_accounts (
+  id BIGSERIAL PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS candidate_profiles (
+  account_id BIGINT PRIMARY KEY REFERENCES candidate_accounts(id) ON DELETE CASCADE,
+  full_name TEXT NOT NULL DEFAULT '',
+  location TEXT NOT NULL DEFAULT '',
+  desired_role TEXT NOT NULL DEFAULT '',
+  skills TEXT[] NOT NULL DEFAULT '{}',
+  resume_text TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS candidate_sessions (
+  token_hash CHAR(64) PRIMARY KEY,
+  account_id BIGINT NOT NULL REFERENCES candidate_accounts(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS candidate_sessions_account_idx
+  ON candidate_sessions (account_id);
+CREATE INDEX IF NOT EXISTS candidate_sessions_expiry_idx
+  ON candidate_sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS candidate_saved_jobs (
+  account_id BIGINT NOT NULL REFERENCES candidate_accounts(id) ON DELETE CASCADE,
+  job_id BIGINT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (account_id, job_id)
+);
+
+CREATE TABLE IF NOT EXISTS contact_messages (
+  id BIGSERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  category TEXT NOT NULL,
+  message TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT contact_messages_category_check CHECK (category IN ('support', 'press', 'sales', 'partnership', 'enterprise', 'other')),
+  CONSTRAINT contact_messages_status_check CHECK (status IN ('open', 'resolved'))
+);
+CREATE INDEX IF NOT EXISTS contact_messages_queue_idx
+  ON contact_messages (created_at)
+  WHERE status = 'open';
+
 COMMIT;
