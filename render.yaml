@@ -27,6 +27,14 @@ services:
         value: ""
       - key: COMPANY_SOURCE_MAP
         value: "{}"
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
 
 databases:
   - name: aveiq-db

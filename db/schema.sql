@@ -33,6 +33,14 @@ CREATE TABLE IF NOT EXISTS jobs (
   CONSTRAINT jobs_status_check CHECK (status IN ('pending', 'published', 'rejected', 'expired'))
 );
 
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source_name TEXT NOT NULL DEFAULT 'Legacy source';
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS company_url TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS career_level TEXT NOT NULL DEFAULT 'unspecified';
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS company_type TEXT NOT NULL DEFAULT 'Employer';
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS is_verified BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+
 CREATE INDEX IF NOT EXISTS jobs_public_listing_idx
   ON jobs (published_at DESC NULLS LAST, created_at DESC)
   WHERE status = 'published';
@@ -88,10 +96,12 @@ CREATE INDEX IF NOT EXISTS source_syncs_success_idx
 CREATE TABLE IF NOT EXISTS candidate_accounts (
   id BIGSERIAL PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
+  password_hash TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE candidate_accounts ALTER COLUMN password_hash DROP NOT NULL;
 
 CREATE TABLE IF NOT EXISTS candidate_profiles (
   account_id BIGINT PRIMARY KEY REFERENCES candidate_accounts(id) ON DELETE CASCADE,
@@ -113,6 +123,28 @@ CREATE INDEX IF NOT EXISTS candidate_sessions_account_idx
   ON candidate_sessions (account_id);
 CREATE INDEX IF NOT EXISTS candidate_sessions_expiry_idx
   ON candidate_sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS candidate_oauth_identities (
+  id BIGSERIAL PRIMARY KEY,
+  account_id BIGINT NOT NULL REFERENCES candidate_accounts(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  provider_user_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT candidate_oauth_provider_check CHECK (provider IN ('github', 'google')),
+  CONSTRAINT candidate_oauth_identity_unique UNIQUE (provider, provider_user_id),
+  CONSTRAINT candidate_oauth_account_provider_unique UNIQUE (account_id, provider)
+);
+
+CREATE TABLE IF NOT EXISTS candidate_oauth_states (
+  state_hash CHAR(64) PRIMARY KEY,
+  provider TEXT NOT NULL,
+  code_verifier TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT candidate_oauth_state_provider_check CHECK (provider IN ('github', 'google'))
+);
+CREATE INDEX IF NOT EXISTS candidate_oauth_states_expiry_idx
+  ON candidate_oauth_states (expires_at);
 
 CREATE TABLE IF NOT EXISTS candidate_saved_jobs (
   account_id BIGINT NOT NULL REFERENCES candidate_accounts(id) ON DELETE CASCADE,

@@ -20,6 +20,16 @@ const candidateCookie = 'aveiq_candidate';
 const scrypt = promisify(scryptCallback);
 const sourceRegistry = JSON.parse(await readFile(path.join(root, '../data/verified-company-sources.json'), 'utf8'));
 const sessionLifetimeMs = 30 * 24 * 60 * 60 * 1000;
+const oauthProviders = {
+  github: {
+    clientId: 'GITHUB_CLIENT_ID',
+    clientSecret: 'GITHUB_CLIENT_SECRET',
+  },
+  google: {
+    clientId: 'GOOGLE_CLIENT_ID',
+    clientSecret: 'GOOGLE_CLIENT_SECRET',
+  },
+};
 
 const postSchema = z.object({
   title: z.string().trim().min(3).max(140),
@@ -61,7 +71,7 @@ const contactSchema = z.object({
   message: z.string().trim().min(10).max(3000),
 }).strict();
 const accountDeleteSchema = z.object({
-  password: z.string().min(12).max(128),
+  password: z.string().max(128).optional(),
 }).strict();
 
 const careerLevels = new Set(['early-career', 'internship', 'fresher', 'early_career', 'experienced', 'unspecified']);
@@ -84,9 +94,9 @@ function adminToken(expires, secret) {
   return `${expires}.${signature}`;
 }
 
-function setSessionCookie(res, token, env, maxAge, cookieName = adminCookie, cookiePath = '/api/admin') {
+function setSessionCookie(res, token, env, maxAge, cookieName = adminCookie, cookiePath = '/api/admin', sameSite = 'Strict') {
   const secure = env.NODE_ENV === 'production' ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `${cookieName}=${token}; HttpOnly; SameSite=Strict; Path=${cookiePath}; Max-Age=${maxAge}${secure}`);
+  res.append('Set-Cookie', `${cookieName}=${token}; HttpOnly; SameSite=${sameSite}; Path=${cookiePath}; Max-Age=${maxAge}${secure}`);
 }
 
 function cookieValue(req, name) {
@@ -99,6 +109,32 @@ function cookieValue(req, name) {
 
 function hashToken(token) {
   return createHash('sha256').update(token).digest('hex');
+}
+
+function oauthCookie(provider) {
+  return `aveiq_oauth_${provider}`;
+}
+
+function setOAuthCookie(res, token, env, maxAge, provider) {
+  const secure = env.NODE_ENV === 'production' ? '; Secure' : '';
+  res.append('Set-Cookie', `${oauthCookie(provider)}=${token}; HttpOnly; SameSite=Lax; Path=/api/auth; Max-Age=${maxAge}${secure}`);
+}
+
+function oauthConfigured(env, provider) {
+  const keys = oauthProviders[provider];
+  return Boolean(keys && String(env[keys.clientId] || '').trim() && String(env[keys.clientSecret] || '').trim());
+}
+
+function oauthCallbackUrl(appOrigin, provider) {
+  return `${appOrigin}/api/auth/${provider}/callback`;
+}
+
+function logDatabaseError(label, error) {
+  console.error(label, {
+    message: error?.message || 'Unknown database error',
+    code: error?.code || null,
+    detail: error?.detail || null,
+  });
 }
 
 async function passwordHash(password) {
@@ -122,7 +158,7 @@ async function createCandidateSession(database, accountId, res, env) {
     'INSERT INTO candidate_sessions(token_hash,account_id,expires_at) VALUES($1,$2,$3)',
     [hashToken(token), accountId, expiresAt],
   );
-  setSessionCookie(res, token, env, sessionLifetimeMs / 1000, candidateCookie, '/api');
+  setSessionCookie(res, token, env, sessionLifetimeMs / 1000, candidateCookie, '/api', 'Lax');
   return expiresAt;
 }
 
@@ -137,7 +173,8 @@ async function requireCandidate(req, res, next) {
   if (!token) return res.status(401).json({ error: 'Sign in to continue' });
   try {
     const { rows } = await req.app.locals.pool.query(`
-      SELECT a.id,a.email,p.full_name,p.location,p.desired_role,p.skills,p.resume_text
+      SELECT a.id,a.email,a.password_hash IS NOT NULL AS has_password,
+        p.full_name,p.location,p.desired_role,p.skills,p.resume_text
       FROM candidate_sessions s
       JOIN candidate_accounts a ON a.id=s.account_id
       LEFT JOIN candidate_profiles p ON p.account_id=a.id
@@ -201,17 +238,18 @@ async function updateSubmissionStatus(pool, idValue, status) {
   }
 }
 
-export function createApp({ pool, env = process.env } = {}) {
+export function createApp({ pool, env = process.env, fetchImpl = globalThis.fetch } = {}) {
   const database = pool || new Pool({
     connectionString: env.DATABASE_URL,
     ssl: env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
   });
   const app = express();
-  const appOrigin = env.APP_ORIGIN || env.RENDER_EXTERNAL_URL || 'http://localhost:3000';
+  const appOrigin = new URL(env.APP_ORIGIN || env.RENDER_EXTERNAL_URL || 'http://localhost:3000').origin;
   app.locals.env = env;
   app.locals.pool = database;
   app.locals.appOrigin = appOrigin;
 
+  app.set('trust proxy', env.NODE_ENV === 'production' ? 1 : false);
   app.use(helmet({ contentSecurityPolicy: false }));
   app.use(cors({ origin: appOrigin, credentials: true }));
   app.use(express.json({ limit: '300kb' }));
@@ -247,10 +285,10 @@ export function createApp({ pool, env = process.env } = {}) {
           if (error.code === '23505') return res.status(409).json({ error: 'An account with this email already exists' });
           throw error;
         } finally {
-          client.release();
+          client?.release();
         }
         const expiresAt = await createCandidateSession(database, account.id, res, env);
-        return res.status(201).json({ user: { id: account.id, email: account.email, fullName: '' }, expiresAt });
+        return res.status(201).json({ user: { id: account.id, email: account.email, fullName: '', has_password: true }, expiresAt });
       } catch (error) {
         console.error('Could not create candidate account:', error.message);
         return res.status(500).json({ error: 'Could not create account' });
@@ -265,7 +303,7 @@ export function createApp({ pool, env = process.env } = {}) {
       if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email and password' });
       try {
         const { rows } = await database.query(`
-          SELECT a.id,a.email,a.password_hash,p.full_name
+            SELECT a.id,a.email,a.password_hash,p.full_name
           FROM candidate_accounts a
           LEFT JOIN candidate_profiles p ON p.account_id=a.id
           WHERE a.email=$1
@@ -275,7 +313,7 @@ export function createApp({ pool, env = process.env } = {}) {
           return res.status(401).json({ error: 'Email or password is incorrect' });
         }
         const expiresAt = await createCandidateSession(database, account.id, res, env);
-        return res.json({ user: { id: account.id, email: account.email, fullName: account.full_name || '' }, expiresAt });
+        return res.json({ user: { id: account.id, email: account.email, fullName: account.full_name || '', has_password: true }, expiresAt });
       } catch (error) {
         console.error('Candidate sign-in failed:', error.message);
         return res.status(500).json({ error: 'Could not sign in' });
@@ -287,13 +325,16 @@ export function createApp({ pool, env = process.env } = {}) {
     if (!token) return res.json({ user: null });
     try {
       const { rows } = await database.query(`
-        SELECT a.id,a.email,p.full_name,p.location,p.desired_role,p.skills
+        SELECT a.id,a.email,a.password_hash IS NOT NULL AS has_password,
+          p.full_name,p.location,p.desired_role,p.skills
         FROM candidate_sessions s
         JOIN candidate_accounts a ON a.id=s.account_id
         LEFT JOIN candidate_profiles p ON p.account_id=a.id
         WHERE s.token_hash=$1 AND s.expires_at>NOW()
       `, [hashToken(token)]);
-      return res.json({ user: rows[0] || null });
+      if (!rows[0]) return res.json({ user: null });
+      const { password_hash: _passwordHash, ...user } = rows[0];
+      return res.json({ user });
     } catch (error) {
       console.error('Could not load candidate session:', error.message);
       return res.status(500).json({ error: 'Could not load account' });
@@ -313,15 +354,190 @@ export function createApp({ pool, env = process.env } = {}) {
     }
   });
 
+  app.get('/api/auth/providers', (_req, res) => {
+    return res.json({
+      github: oauthConfigured(env, 'github'),
+      google: oauthConfigured(env, 'google'),
+    });
+  });
+
+  for (const provider of Object.keys(oauthProviders)) {
+    app.get(`/api/auth/${provider}`, async (_req, res) => {
+      if (!oauthConfigured(env, provider)) return res.redirect(303, `${appOrigin}/?auth_error=provider_unavailable`);
+      const state = randomBytes(32).toString('base64url');
+      const verifier = randomBytes(48).toString('base64url');
+      const challenge = createHash('sha256').update(verifier).digest('base64url');
+      try {
+        await database.query('DELETE FROM candidate_oauth_states WHERE expires_at<=NOW()');
+        await database.query(
+          'INSERT INTO candidate_oauth_states(state_hash,provider,code_verifier,expires_at) VALUES($1,$2,$3,NOW()+INTERVAL \'10 minutes\')',
+          [hashToken(state), provider, verifier],
+        );
+        setOAuthCookie(res, state, env, 600, provider);
+        const callback = oauthCallbackUrl(appOrigin, provider);
+        const authorizeUrl = provider === 'github'
+          ? new URL('https://github.com/login/oauth/authorize')
+          : new URL('https://accounts.google.com/o/oauth2/v2/auth');
+        authorizeUrl.searchParams.set('client_id', env[oauthProviders[provider].clientId]);
+        authorizeUrl.searchParams.set('redirect_uri', callback);
+        authorizeUrl.searchParams.set('response_type', 'code');
+        authorizeUrl.searchParams.set('scope', provider === 'github' ? 'read:user user:email' : 'openid email profile');
+        authorizeUrl.searchParams.set('state', state);
+        authorizeUrl.searchParams.set('code_challenge', challenge);
+        authorizeUrl.searchParams.set('code_challenge_method', 'S256');
+        return res.redirect(302, authorizeUrl.toString());
+      } catch (error) {
+        logDatabaseError(`Could not start ${provider} sign-in:`, error);
+        return res.redirect(303, `${appOrigin}/?auth_error=oauth_unavailable`);
+      }
+    });
+
+    app.get(`/api/auth/${provider}/callback`, async (req, res) => {
+      const state = String(req.query.state || '');
+      const stateCookie = cookieValue(req, oauthCookie(provider));
+      setOAuthCookie(res, '', env, 0, provider);
+      const code = typeof req.query.code === 'string' ? req.query.code : '';
+      if (!code || code.length > 2048 || !state || !stateCookie || !safeEqual(state, stateCookie) || req.query.error) {
+        return res.redirect(303, `${appOrigin}/?auth_error=oauth_cancelled`);
+      }
+
+      let stateResult;
+      try {
+        stateResult = await database.query(
+          'DELETE FROM candidate_oauth_states WHERE state_hash=$1 AND provider=$2 AND expires_at>NOW() RETURNING code_verifier',
+          [hashToken(state), provider],
+        );
+      } catch (error) {
+        logDatabaseError(`Could not validate ${provider} sign-in:`, error);
+        return res.redirect(303, `${appOrigin}/?auth_error=oauth_failed`);
+      }
+      if (!stateResult.rows[0]) return res.redirect(303, `${appOrigin}/?auth_error=oauth_expired`);
+
+      let providerProfile;
+      let email;
+      try {
+        const callback = oauthCallbackUrl(appOrigin, provider);
+        const tokenBody = new URLSearchParams({
+          client_id: env[oauthProviders[provider].clientId],
+          client_secret: env[oauthProviders[provider].clientSecret],
+          code,
+          redirect_uri: callback,
+          code_verifier: stateResult.rows[0].code_verifier,
+        });
+        const tokenResponse = await fetchImpl(
+          provider === 'github' ? 'https://github.com/login/oauth/access_token' : 'https://oauth2.googleapis.com/token',
+          {
+            method: 'POST',
+            headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: tokenBody,
+            signal: AbortSignal.timeout(10_000),
+          },
+        );
+        if (!tokenResponse.ok) throw new Error(`${provider} token exchange failed (${tokenResponse.status})`);
+        const tokenData = await tokenResponse.json();
+        if (!tokenData.access_token) throw new Error(`${provider} did not return an access token`);
+        const profileResponse = await fetchImpl(
+          provider === 'github' ? 'https://api.github.com/user' : 'https://openidconnect.googleapis.com/v1/userinfo',
+          {
+            headers: {
+              Authorization: `Bearer ${tokenData.access_token}`,
+              Accept: 'application/json',
+              ...(provider === 'github' ? { 'User-Agent': 'Aveiq' } : {}),
+            },
+            signal: AbortSignal.timeout(10_000),
+          },
+        );
+        if (!profileResponse.ok) throw new Error(`${provider} profile request failed (${profileResponse.status})`);
+        providerProfile = await profileResponse.json();
+        email = providerProfile.email;
+        if (provider === 'github') {
+          const emailsResponse = await fetchImpl('https://api.github.com/user/emails', {
+            headers: { Authorization: `Bearer ${tokenData.access_token}`, Accept: 'application/json', 'User-Agent': 'Aveiq' },
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (!emailsResponse.ok) throw new Error(`GitHub email request failed (${emailsResponse.status})`);
+          const emails = await emailsResponse.json();
+          email = emails.find(item => item.primary && item.verified)?.email;
+        } else if (providerProfile.email_verified !== true) {
+          throw new Error('Google did not confirm the email address');
+        }
+        if (typeof email !== 'string' || !z.string().email().safeParse(email).success) {
+          throw new Error(`${provider} did not provide a verified email address`);
+        }
+      } catch (error) {
+        logDatabaseError(`${provider} sign-in failed:`, error);
+        return res.redirect(303, `${appOrigin}/?auth_error=oauth_failed`);
+      }
+
+      const providerUserId = providerProfile.id ?? providerProfile.sub;
+      if (providerUserId === undefined || providerUserId === null || String(providerUserId).length > 255) {
+        logDatabaseError(`${provider} sign-in failed:`, new Error('Provider did not return a valid account identifier'));
+        return res.redirect(303, `${appOrigin}/?auth_error=oauth_failed`);
+      }
+      let client;
+      let accountId;
+      try {
+        client = await database.connect();
+        await client.query('BEGIN');
+        const identity = await client.query(
+          'SELECT account_id FROM candidate_oauth_identities WHERE provider=$1 AND provider_user_id=$2',
+          [provider, String(providerUserId)],
+        );
+        if (identity.rows[0]) {
+          accountId = identity.rows[0].account_id;
+        } else {
+          const normalizedEmail = email.trim().toLowerCase();
+          const inserted = await client.query(
+            'INSERT INTO candidate_accounts(email,password_hash) VALUES($1,NULL) ON CONFLICT(email) DO NOTHING RETURNING id',
+            [normalizedEmail],
+          );
+          accountId = inserted.rows[0]?.id;
+          if (!accountId) {
+            const existing = await client.query('SELECT id FROM candidate_accounts WHERE email=$1', [normalizedEmail]);
+            accountId = existing.rows[0]?.id;
+          }
+          if (!accountId) throw new Error('Could not link the provider account to a candidate account');
+          await client.query(
+            'INSERT INTO candidate_profiles(account_id,full_name) VALUES($1,$2) ON CONFLICT(account_id) DO NOTHING',
+            [accountId, String(providerProfile.name || providerProfile.login || '').slice(0, 120)],
+          );
+          await client.query(
+            'INSERT INTO candidate_oauth_identities(account_id,provider,provider_user_id) VALUES($1,$2,$3)',
+            [accountId, provider, String(providerUserId)],
+          );
+        }
+        await client.query('COMMIT');
+      } catch (error) {
+        try {
+          await client?.query('ROLLBACK');
+        } catch (rollbackError) {
+          logDatabaseError('Could not roll back OAuth account linking:', rollbackError);
+        }
+        logDatabaseError(`${provider} account linking failed:`, error);
+        return res.redirect(303, `${appOrigin}/?auth_error=oauth_failed`);
+      } finally {
+        client?.release();
+      }
+      try {
+        await createCandidateSession(database, accountId, res, env);
+        return res.redirect(303, `${appOrigin}/?oauth=success`);
+      } catch (error) {
+        logDatabaseError(`Could not create ${provider} candidate session:`, error);
+        return res.redirect(303, `${appOrigin}/?auth_error=oauth_failed`);
+      }
+    });
+  }
+
   app.delete('/api/auth/account', requireCandidate, async (req, res) => {
-    const parsed = accountDeleteSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ error: 'Enter your password to delete your account' });
+    const parsed = accountDeleteSchema.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: 'Account confirmation is invalid' });
     try {
       const { rows } = await database.query(
         'SELECT password_hash FROM candidate_accounts WHERE id=$1',
         [req.candidate.id],
       );
-      if (!rows[0] || !await passwordMatches(parsed.data.password, rows[0].password_hash)) {
+      if (!rows[0] || (rows[0].password_hash &&
+          (!parsed.data.password || !await passwordMatches(parsed.data.password, rows[0].password_hash)))) {
         return res.status(401).json({ error: 'Password is incorrect' });
       }
       await database.query('DELETE FROM candidate_accounts WHERE id=$1', [req.candidate.id]);
@@ -334,6 +550,15 @@ export function createApp({ pool, env = process.env } = {}) {
   });
 
   app.get('/api/companies', async (_req, res) => {
+    const companies = sourceRegistry.map(source => ({
+      name: source.company,
+      companyType: source.companyType,
+      market: source.market || source.focus,
+      focus: source.focus,
+      careersUrl: source.careersUrl,
+      sourceType: source.ats,
+      activeJobs: null,
+    }));
     try {
       const { rows } = await database.query(`
         SELECT company_name,COUNT(*)::int AS active_jobs
@@ -342,19 +567,11 @@ export function createApp({ pool, env = process.env } = {}) {
         GROUP BY company_name
       `);
       const counts = new Map(rows.map(row => [row.company_name.toLowerCase(), row.active_jobs]));
-      return res.json({
-        companies: sourceRegistry.map(source => ({
-          name: source.company,
-          companyType: source.companyType,
-          market: source.market || source.focus,
-          careersUrl: source.careersUrl,
-          sourceType: source.ats,
-          activeJobs: counts.get(source.company.toLowerCase()) || 0,
-        })),
-      });
+      for (const company of companies) company.activeJobs = counts.get(company.name.toLowerCase()) || 0;
+      return res.json({ companies, listingCountsAvailable: true });
     } catch (error) {
-      console.error('Could not load verified company directory:', error.message);
-      return res.status(500).json({ error: 'Could not load companies' });
+      logDatabaseError('Could not load verified company listing counts:', error);
+      return res.json({ companies, listingCountsAvailable: false });
     }
   });
 
@@ -562,17 +779,24 @@ export function createApp({ pool, env = process.env } = {}) {
     }
     sql += " ORDER BY CASE WHEN company_type='Startup' THEN 0 ELSE 1 END, published_at DESC NULLS LAST, created_at DESC LIMIT 300";
     try {
-      const [{ rows }, sync] = await Promise.all([
-        database.query(sql, values),
-        database.query("SELECT MAX(completed_at) AS last_success FROM source_syncs WHERE status='success'"),
-      ]);
+      const { rows } = await database.query(sql, values);
+      let lastSuccessfulSync = null;
+      let syncStatusAvailable = true;
+      try {
+        const sync = await database.query("SELECT MAX(completed_at) AS last_success FROM source_syncs WHERE status='success'");
+        lastSuccessfulSync = sync.rows[0]?.last_success || null;
+      } catch (error) {
+        syncStatusAvailable = false;
+        logDatabaseError('Could not load source refresh status:', error);
+      }
       return res.json({
         jobs: rows,
         updatedAt: new Date().toISOString(),
-        lastSuccessfulSync: sync.rows[0]?.last_success || null,
+        lastSuccessfulSync,
+        syncStatusAvailable,
       });
     } catch (error) {
-      console.error('Listing query failed:', error.message);
+      logDatabaseError('Listing query failed:', error);
       return res.status(500).json({ error: 'Could not retrieve listings' });
     }
   });

@@ -61,6 +61,9 @@ test('candidate and admin pages are served by the app', async () => {
     assert.match(html, /id="company-filter"[^>]*>[\s\S]*?<option>Startup<\/option>/);
     assert.match(html, /id="signup-form"/);
     assert.match(html, /id="ats-form"/);
+    assert.match(html, /\*\[hidden\]\{display:none!important\}/);
+    assert.match(html, /id="google-auth"/);
+    assert.match(html, /id="github-auth"/);
     assert.match(html, /Engineers/);
     assert.doesNotMatch(html, /href="\/admin"/);
     const admin = await fetch(`${baseUrl}/admin`);
@@ -97,9 +100,9 @@ test('candidate signup hashes passwords and creates an HTTP-only session', async
       body: JSON.stringify({ email: 'Person@Example.in', password: 'a-long-safe-password-123' }),
     });
     assert.equal(response.status, 201);
-    assert.deepEqual((await response.json()).user, { id: 19, email: 'person@example.in', fullName: '' });
+    assert.deepEqual((await response.json()).user, { id: 19, email: 'person@example.in', fullName: '', has_password: true });
     const cookieHeader = response.headers.get('set-cookie');
-    assert.match(cookieHeader, /^aveiq_candidate=[\w-]+; HttpOnly; SameSite=Strict; Path=\/api;/);
+    assert.match(cookieHeader, /aveiq_candidate=[\w-]+; HttpOnly; SameSite=Lax; Path=\/api;/);
     assert.match(cookieHeader, /; Secure$/);
     assert.match(savedPasswordHash, /^scrypt\$[a-f\d]{32}\$[a-f\d]{128}$/);
     assert.notEqual(savedPasswordHash, 'a-long-safe-password-123');
@@ -213,6 +216,153 @@ test('verified company source directory lists the official careers board and act
     assert.equal(atlys.careersUrl, 'https://careers.atlys.com/');
     assert.equal(data.companies.length, 11);
   });
+});
+
+test('company career sources stay visible when live listing counts cannot be read', async () => {
+  const pool = fakePool({
+    query(sql) {
+      if (sql.includes('GROUP BY company_name')) throw new Error('database column unavailable');
+    },
+  });
+  const app = createApp({ pool, env: { APP_ORIGIN: 'http://localhost:3000' } });
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await withServer(app, async baseUrl => {
+      const response = await fetch(`${baseUrl}/api/companies`);
+      const data = await response.json();
+      assert.equal(response.status, 200);
+      assert.equal(data.listingCountsAvailable, false);
+      assert.equal(data.companies.length, 11);
+      assert.equal(data.companies[0].activeJobs, null);
+      assert.ok(data.companies[0].careersUrl);
+    });
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test('job listings remain available when source refresh metadata is unavailable', async () => {
+  const pool = fakePool({
+    query(sql) {
+      if (sql.includes('MAX(completed_at)')) throw new Error('source_syncs unavailable');
+      if (sql.includes('SELECT id,title')) return { rows: [{ id: 9, title: 'Engineer Intern' }] };
+    },
+  });
+  const app = createApp({ pool, env: { APP_ORIGIN: 'http://localhost:3000' } });
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await withServer(app, async baseUrl => {
+      const response = await fetch(`${baseUrl}/api/jobs`);
+      const data = await response.json();
+      assert.equal(response.status, 200);
+      assert.equal(data.jobs.length, 1);
+      assert.equal(data.syncStatusAvailable, false);
+      assert.equal(data.lastSuccessfulSync, null);
+    });
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test('Render proxy forwarding is trusted only for the configured production hop', async () => {
+  const app = createApp({ pool: fakePool(), env: { NODE_ENV: 'production' } });
+  assert.equal(app.get('trust proxy'), 1);
+  await withServer(app, async baseUrl => {
+    const response = await fetch(`${baseUrl}/api/health`, { headers: { 'x-forwarded-for': '203.0.113.8' } });
+    assert.equal(response.status, 200);
+  });
+});
+
+test('GitHub OAuth uses state and PKCE, verifies email and creates a candidate session', async () => {
+  const pool = fakePool({
+    query(sql) {
+      if (sql.includes('DELETE FROM candidate_oauth_states WHERE state_hash')) return { rows: [{ code_verifier: 'expected-verifier' }] };
+      return null;
+    },
+    connectQuery(sql, values) {
+      if (sql.includes('SELECT account_id FROM candidate_oauth_identities')) return { rows: [] };
+      if (sql.includes('INSERT INTO candidate_accounts')) return { rows: [{ id: 31 }] };
+      return { rows: [] };
+    },
+  });
+  const requests = [];
+  const app = createApp({
+    pool,
+    env: {
+      APP_ORIGIN: 'https://aveiq.example',
+      GITHUB_CLIENT_ID: 'github-client-id',
+      GITHUB_CLIENT_SECRET: 'github-client-secret',
+    },
+    async fetchImpl(url, options = {}) {
+      requests.push({ url: String(url), options });
+      if (String(url).includes('/access_token')) return new Response(JSON.stringify({ access_token: 'provider-token' }));
+      if (String(url).endsWith('/user/emails')) return new Response(JSON.stringify([{ email: 'candidate@example.in', primary: true, verified: true }]));
+      return new Response(JSON.stringify({ id: 123, name: 'Candidate' }));
+    },
+  });
+  await withServer(app, async baseUrl => {
+    const providers = await fetch(`${baseUrl}/api/auth/providers`);
+    assert.deepEqual(await providers.json(), { github: true, google: false });
+
+    const begin = await fetch(`${baseUrl}/api/auth/github`, { redirect: 'manual' });
+    assert.equal(begin.status, 302);
+    const authorization = new URL(begin.headers.get('location'));
+    assert.equal(authorization.origin, 'https://github.com');
+    assert.equal(authorization.searchParams.get('code_challenge_method'), 'S256');
+    const state = authorization.searchParams.get('state');
+    const stateCookie = begin.headers.get('set-cookie').match(/aveiq_oauth_github=([^;,]+)/)[1];
+    assert.equal(stateCookie, state);
+
+    const callback = await fetch(`${baseUrl}/api/auth/github/callback?code=one-time-code&state=${encodeURIComponent(state)}`, {
+      redirect: 'manual',
+      headers: { cookie: `aveiq_oauth_github=${stateCookie}` },
+    });
+    assert.equal(callback.status, 303);
+    assert.equal(callback.headers.get('location'), 'https://aveiq.example/?oauth=success');
+    assert.match(callback.headers.get('set-cookie'), /aveiq_oauth_github=; HttpOnly; SameSite=Lax; Path=\/api\/auth; Max-Age=0/);
+    assert.match(callback.headers.get('set-cookie'), /aveiq_candidate=.*SameSite=Lax/);
+    assert.equal(new URLSearchParams(requests[0].options.body).get('code_verifier'), 'expected-verifier');
+    assert.ok(pool.calls.some(call => call.sql.includes('INSERT INTO candidate_oauth_identities')));
+  });
+});
+
+test('Google OAuth rejects an unverified email before creating an account', async () => {
+  const pool = fakePool({
+    query(sql) {
+      if (sql.includes('DELETE FROM candidate_oauth_states WHERE state_hash')) return { rows: [{ code_verifier: 'google-verifier' }] };
+      return null;
+    },
+  });
+  const app = createApp({
+    pool,
+    env: { APP_ORIGIN: 'https://aveiq.example', GOOGLE_CLIENT_ID: 'google-client-id', GOOGLE_CLIENT_SECRET: 'google-client-secret' },
+    async fetchImpl(url) {
+      if (String(url).includes('/token')) return new Response(JSON.stringify({ access_token: 'provider-token' }));
+      return new Response(JSON.stringify({ sub: 'google-user', email: 'candidate@example.in', email_verified: false }));
+    },
+  });
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await withServer(app, async baseUrl => {
+      const begin = await fetch(`${baseUrl}/api/auth/google`, { redirect: 'manual' });
+      const authorization = new URL(begin.headers.get('location'));
+      assert.equal(authorization.origin, 'https://accounts.google.com');
+      const state = authorization.searchParams.get('state');
+      const stateCookie = begin.headers.get('set-cookie').match(/aveiq_oauth_google=([^;,]+)/)[1];
+      const callback = await fetch(`${baseUrl}/api/auth/google/callback?code=one-time-code&state=${encodeURIComponent(state)}`, {
+        redirect: 'manual',
+        headers: { cookie: `aveiq_oauth_google=${stateCookie}` },
+      });
+      assert.equal(callback.status, 303);
+      assert.equal(callback.headers.get('location'), 'https://aveiq.example/?auth_error=oauth_failed');
+      assert.equal(pool.calls.some(call => call.sql.includes('INSERT INTO candidate_accounts')), false);
+    });
+  } finally {
+    console.error = originalError;
+  }
 });
 
 test('contact form persists a categorized message for private review', async () => {

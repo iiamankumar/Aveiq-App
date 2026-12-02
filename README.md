@@ -21,6 +21,13 @@ The repository includes a Render Blueprint. [Deploy Aveiq to Render](https://ren
 
 The Blueprint uses Render's free web and PostgreSQL plans to make a no-cost demo possible. Free web services can sleep when idle, and free PostgreSQL databases expire after 30 days and have no backups. Do not put real candidate or employer data there; upgrade to a durable database plan and configure backups before production.
 
+Candidate sign-in supports email/password. GitHub and Google OAuth are enabled only after their client credentials are configured in Render (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`). Register these callback URLs with each provider, replacing the host with the deployed Render service URL:
+
+- GitHub: `https://YOUR-SERVICE.onrender.com/api/auth/github/callback`
+- Google: `https://YOUR-SERVICE.onrender.com/api/auth/google/callback`
+
+For Google, also add the deployed service origin as an authorized JavaScript origin. The app requests verified email, uses OAuth state and PKCE, and stores provider identities separately from candidate passwords. The sign-in buttons appear only for providers with both credentials configured. Existing verified-email accounts can use OAuth to connect that provider.
+
 For scheduled ingestion, add the deployed base URL (without a trailing slash) as the GitHub Actions repository variable `AVEIQ_APP_URL`, and copy the generated `INGEST_SECRET` into the repository Actions secret `AVEIQ_INGEST_SECRET`. Run the “Refresh official job sources” workflow manually after setup; later runs trigger ingestion over HTTPS without exposing the database URL to GitHub Actions. The trigger returns before the background import completes; check the site’s last successful source refresh after the first run.
 
 No environment files are stored in this repository. Git ignores `.env*`; create a local `.env` file only on your machine, and use Render's secret environment variables and GitHub Actions secrets for deployed credentials.
@@ -51,6 +58,7 @@ A successful complete board fetch is authoritative: postings no longer present a
 - `GET /api/jobs/:id` — active job details.
 - `GET /api/companies` — curated verified company career sources and live listing counts.
 - `POST /api/auth/signup`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`, `DELETE /api/auth/account` — candidate accounts and sessions. Passwords use scrypt hashes; sessions use HttpOnly cookies.
+- `GET /api/auth/providers`, `GET /api/auth/github`, `GET /api/auth/google` — configured social sign-in providers and OAuth starts; callbacks are `/api/auth/{provider}/callback`.
 - `GET /api/profile`, `PUT /api/profile` — private candidate profile and resume text.
 - `GET /api/saved-jobs`, `POST /api/jobs/:id/save`, `DELETE /api/jobs/:id/save` — account-synced saved jobs.
 - `POST /api/profile/ats-score` — transparent rule-based comparison of profile resume text with an active job description. This is not a third-party ATS result or hiring prediction.
